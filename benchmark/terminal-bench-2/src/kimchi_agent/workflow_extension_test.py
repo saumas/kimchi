@@ -11,10 +11,14 @@ injectable seam throughout.
 
 import io
 import json
+import subprocess
 import tarfile
 from collections.abc import Callable
 from pathlib import Path
 
+import pytest
+
+from kimchi_agent import workflow_extension
 from kimchi_agent.workflow_extension import (
     DirExtensionSpec,
     NpmExtensionSpec,
@@ -341,3 +345,115 @@ def test_resolve_npm_writes_marker_only_after_a_complete_install(tmp_path: Path)
     # was renamed into place, not left behind under the cache root.
     leftovers = [p for p in cache_root.iterdir() if p.name.startswith(".kimchi-npm-stage-")]
     assert leftovers == []
+
+
+# --- publishing a finished build: never destroy a directory in place ---------
+
+
+def test_resolve_npm_reuses_a_complete_entry_another_process_published_mid_install(tmp_path: Path) -> None:
+    """The publish-time race, made deterministic.
+
+    Two `harbor run` jobs sharing one cache root is the only way to reach this
+    path — in-process, harbor's concurrent trials are asyncio tasks on one
+    event loop and the blocking `npm` calls pin it for the whole resolve. So
+    the other process is simulated *from inside* the install seam: it finishes
+    and publishes a complete entry at the exact cache key this resolve is
+    about to claim, while this resolve is still inside `npm install`.
+
+    Its entry must be reused intact. Deleting it to make room for an
+    equivalent rebuild is not merely wasteful: a third job that hit the cache
+    moments ago may be uploading out of `cache_dir/package` right now.
+    """
+    cache_root = tmp_path / "cache"
+    spec = NpmExtensionSpec(raw="npm:@kimchi-dev/kimchi-workflows@0.1.0")
+    cache_dir = cache_root / "kimchi-dev-kimchi-workflows-0.1.0"
+
+    def install_and_lose_the_race(package_dir: Path) -> None:
+        (package_dir / "node_modules" / "jiti").mkdir(parents=True, exist_ok=True)
+        winner_package = cache_dir / "package"
+        winner_package.mkdir(parents=True)
+        (winner_package / "package.json").write_text(json.dumps({"name": "fake-pkg"}))
+        (winner_package / "published-by-the-other-process").write_text("x\n")
+        (cache_dir / ".install-complete.json").write_text(
+            json.dumps(
+                {
+                    "identity": "npm:@kimchi-dev/kimchi-workflows@0.1.0+sha512-winner==",
+                    "short_identity": "npm:@kimchi-dev/kimchi-workflows@0.1.0+winner",
+                }
+            )
+        )
+
+    resolved = resolve_extension_spec(
+        spec,
+        cache_root=cache_root,
+        npm_pack=_fake_npm_pack(version="0.1.0", calls=[]),
+        npm_install_runtime_deps=install_and_lose_the_race,
+    )
+
+    # The winner's provenance, not this process's own — the returned identity
+    # is the one on disk, so result.json cannot claim a build that got discarded.
+    assert resolved.identity == "npm:@kimchi-dev/kimchi-workflows@0.1.0+sha512-winner=="
+    assert resolved.host_dir == cache_dir / "package"
+    # Reused intact rather than deleted and replaced by an equivalent rebuild.
+    assert (resolved.host_dir / "published-by-the-other-process").is_file()
+    # And this resolve's own discarded build left nothing behind under the cache root.
+    assert sorted(p.name for p in cache_root.iterdir()) == [cache_dir.name]
+
+
+def test_resolve_npm_replaces_a_marker_less_leftover_without_leaving_a_quarantine_behind(tmp_path: Path) -> None:
+    # A marker-less directory occupying the cache key is a leftover from an
+    # interrupted resolve, and unlike the complete entry above it must NOT be
+    # reused. It is still renamed aside rather than removed where it stands
+    # (see _publish_npm_cache_entry) — so what this pins is that the aside
+    # copy really is cleaned up afterwards, and that the fresh build wins.
+    cache_root = tmp_path / "cache"
+    spec = NpmExtensionSpec(raw="npm:@kimchi-dev/kimchi-workflows@0.1.0")
+    cache_dir = cache_root / "kimchi-dev-kimchi-workflows-0.1.0"
+    stale_package = cache_dir / "package"
+    stale_package.mkdir(parents=True)
+    (stale_package / "package.json").write_text("{}")
+    (stale_package / "half-installed-leftover").write_text("x\n")
+    # Deliberately NO .install-complete.json marker written.
+
+    resolved = resolve_extension_spec(
+        spec,
+        cache_root=cache_root,
+        npm_pack=_fake_npm_pack(version="0.1.0", calls=[]),
+        npm_install_runtime_deps=_fake_npm_install([]),
+    )
+
+    assert resolved.host_dir == cache_dir / "package"
+    assert (resolved.host_dir / "node_modules" / "jiti").is_dir()
+    assert not (resolved.host_dir / "half-installed-leftover").exists()
+    assert (cache_dir / ".install-complete.json").is_file()
+    # Nothing of the leftover — nor any quarantine or staging dir — survives.
+    assert sorted(p.name for p in cache_root.iterdir()) == [cache_dir.name]
+
+
+# --- host-side execution boundary ---------------------------------------------
+
+
+def test_npm_install_runtime_deps_ignores_lifecycle_scripts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Reaches past the injectable seam to the real ``_npm_install_runtime_deps``
+    on purpose: this is the one call in the whole adapter that runs a resolved
+    extension's code (or a dependency's) on the **benchmark host** rather than
+    inside the throwaway task container, and that host holds ``KIMCHI_API_KEY``.
+    Every other test here fakes the seam away, which would let
+    ``--ignore-scripts`` be dropped without a single failure.
+    """
+    captured: list[list[str]] = []
+
+    def fake_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        captured.append(command)
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(workflow_extension.subprocess, "run", fake_run)
+
+    workflow_extension._npm_install_runtime_deps(tmp_path)
+
+    assert len(captured) == 1
+    assert "--ignore-scripts" in captured[0]
+    # The flags this step exists for must survive alongside it.
+    assert captured[0][:2] == ["npm", "install"]
+    assert "--omit=dev" in captured[0]
+    assert "--omit=peer" in captured[0]

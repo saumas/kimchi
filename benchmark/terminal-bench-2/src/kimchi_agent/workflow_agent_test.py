@@ -642,6 +642,112 @@ async def test_install_fails_loudly_when_no_workflow_ts_files_exist(
         await agent.install(FakeEnvironment())
 
 
+async def test_install_does_not_count_a_workflow_file_that_the_upload_filter_strips(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # `workflows/node_modules/@kimchi-dev/kimchi-workflows` really does ship a
+    # `create.workflow.ts`, and WORKFLOWS_UPLOAD_IGNORE strips `node_modules`
+    # from the upload — so a *.workflow.ts found there is proof of nothing. A
+    # guard that scanned the source tree recursively would accept it and let a
+    # workflow-less directory reach a trial; scanning the staged copy cannot.
+    #
+    # Addressed by PATH here because that is the form with no second line of
+    # defence: a name would still fail the top-level check afterwards.
+    _write_fake_kimchi_binary_env(tmp_path, monkeypatch)
+
+    workflows_dir = tmp_path / "workflows"
+    buried = workflows_dir / "node_modules" / "@kimchi-dev" / "kimchi-workflows" / "src" / "host" / "builtin"
+    buried.mkdir(parents=True)
+    (buried / "create.workflow.ts").write_text("export default {}\n")
+    monkeypatch.setattr(workflow_agent_module, "WORKFLOWS_HOST_DIR", workflows_dir)
+
+    fake_extension_dir = tmp_path / "fake-ext"
+    fake_extension_dir.mkdir()
+    agent = _agent(
+        tmp_path,
+        workflow=f"{PROJECT_WORKFLOWS_DIR}/node_modules/@kimchi-dev/kimchi-workflows/src/host/builtin/create.workflow.ts",
+        extension_resolver=lambda spec: ResolvedExtension(
+            host_dir=fake_extension_dir, identity="a" * 40, short_identity="a" * 12
+        ),
+    )
+
+    with pytest.raises(RuntimeError, match=r"\*\.workflow\.ts"):
+        await agent.install(FakeEnvironment())
+
+
+async def test_install_rejects_a_nested_only_layout_when_the_workflow_is_addressed_by_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # `discoverWorkflows` does a non-recursive readdir, so a name can only ever
+    # resolve against the TOP level. A tree whose only *.workflow.ts files are
+    # nested is therefore unusable for `workflow=<declared name>` — and the
+    # recursive upload copying them anyway is exactly what makes that
+    # unusability silent until the trial. Catch it at install instead.
+    _write_fake_kimchi_binary_env(tmp_path, monkeypatch)
+
+    workflows_dir = tmp_path / "workflows"
+    (workflows_dir / "nested").mkdir(parents=True)
+    (workflows_dir / "nested" / "ferment-oneshot.workflow.ts").write_text("export default {}\n")
+    monkeypatch.setattr(workflow_agent_module, "WORKFLOWS_HOST_DIR", workflows_dir)
+
+    fake_extension_dir = tmp_path / "fake-ext"
+    fake_extension_dir.mkdir()
+    agent = _agent(
+        tmp_path,
+        workflow="ferment-oneshot",
+        extension_resolver=lambda spec: ResolvedExtension(
+            host_dir=fake_extension_dir, identity="a" * 40, short_identity="a" * 12
+        ),
+    )
+
+    with pytest.raises(RuntimeError, match="non-recursive"):
+        await agent.install(FakeEnvironment())
+
+
+async def test_install_accepts_a_nested_layout_when_the_workflow_is_addressed_by_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The other half of that guard: `resolveWorkflow` tries an explicit `.ts`
+    # path against the project root BEFORE any name lookup, and that route
+    # reaches a nested file fine. Rejecting this layout — which a purely
+    # top-level check would — would be a false install failure for a
+    # configuration that runs correctly.
+    _write_fake_kimchi_binary_env(tmp_path, monkeypatch)
+
+    workflows_dir = tmp_path / "workflows"
+    (workflows_dir / "nested").mkdir(parents=True)
+    (workflows_dir / "nested" / "ferment-oneshot.workflow.ts").write_text("export default {}\n")
+    monkeypatch.setattr(workflow_agent_module, "WORKFLOWS_HOST_DIR", workflows_dir)
+
+    fake_extension_dir = tmp_path / "fake-ext"
+    fake_extension_dir.mkdir()
+    agent = _agent(
+        tmp_path,
+        workflow=f"{PROJECT_WORKFLOWS_DIR}/nested/ferment-oneshot.workflow.ts",
+        extension_resolver=lambda spec: ResolvedExtension(
+            host_dir=fake_extension_dir, identity="a" * 40, short_identity="a" * 12
+        ),
+    )
+
+    class SnapshottingEnvironment(FakeEnvironment):
+        def __init__(self) -> None:
+            super().__init__()
+            self.staged_files: set[str] = set()
+
+        async def upload_dir(self, source_dir: Path | str, target_dir: str) -> None:
+            await super().upload_dir(source_dir, target_dir)
+            if target_dir == CONTAINER_WORKFLOWS_STAGE_DIR:
+                root = Path(source_dir)
+                self.staged_files = {p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()}
+
+    environment = SnapshottingEnvironment()
+    await agent.install(environment)  # must not raise
+
+    # The nested file has to actually reach the container, or the path form
+    # would resolve to nothing there — the guard passing is only half the claim.
+    assert environment.staged_files == {"nested/ferment-oneshot.workflow.ts"}
+
+
 def test_dir_spec_short_identity_is_not_a_truncated_path(tmp_path: Path) -> None:
     # Regression: `short_identity` exists because a dir: identity does not
     # truncate like a sha does. `dir:<abspath>@<sha>`[:12] is `dir:/Users/m` —

@@ -15,10 +15,12 @@ network.
 """
 
 import json
+import shlex
 import shutil
 import subprocess
 import tarfile
 import tempfile
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -208,9 +210,12 @@ def _npm_install_runtime_deps(package_dir: Path) -> None:
     ``src/host/load-workflow.ts`` imports directly, and pi does not supply it
     to extensions.
     """
+    # --ignore-scripts: this is the only extension code that runs on the host
+    # rather than in the container. Dropping it needs a deliberate decision.
+    command = ["npm", "install", "--omit=dev", "--omit=peer", "--ignore-scripts", "--no-audit", "--no-fund"]
     try:
         result = subprocess.run(
-            ["npm", "install", "--omit=dev", "--omit=peer", "--no-audit", "--no-fund"],
+            command,
             capture_output=True,
             text=True,
             cwd=str(package_dir),
@@ -219,8 +224,9 @@ def _npm_install_runtime_deps(package_dir: Path) -> None:
     except OSError as exc:
         raise RuntimeError(f"could not run 'npm install' in {package_dir}: {exc}") from exc
     if result.returncode != 0:
+        # quote the command actually run, so the message cannot drift from it
         raise RuntimeError(
-            f"'npm install --omit=dev --omit=peer' in {package_dir} failed "
+            f"{shlex.join(command)!r} in {package_dir} failed "
             f"(exit {result.returncode}): {(result.stderr or result.stdout).strip()}"
         )
 
@@ -344,6 +350,43 @@ def _load_npm_cache_entry(cache_dir: Path) -> ResolvedExtension | None:
     return ResolvedExtension(host_dir=package_root, identity=identity, short_identity=short_identity)
 
 
+def _publish_npm_cache_entry(staging: Path, cache_dir: Path, built: ResolvedExtension) -> ResolvedExtension:
+    """
+    A simple rename is going to fail if the target directory exists and is not empty.
+    """
+    try:
+        staging.rename(cache_dir)
+        # renamed successfully
+        return built
+    except OSError:
+        pass
+
+    # check if cache directory exists
+    cached = _load_npm_cache_entry(cache_dir)
+    if cached is not None:
+        return cached
+
+    quarantine: Path | None = cache_dir.with_name(f".{cache_dir.name}.stale-{uuid.uuid4().hex[:12]}")
+    try:
+        cache_dir.rename(quarantine)
+    except OSError:
+        # Another process cleared the same leftover first. Whatever it has done
+        # with the freed name since is one of the two cases already handled.
+        quarantine = None
+    try:
+        staging.rename(cache_dir)
+        return built
+    except OSError:
+        # another process published here first — use its entry, do not fail
+        cached = _load_npm_cache_entry(cache_dir)
+        if cached is None:
+            raise
+        return cached
+    finally:
+        if quarantine is not None:
+            shutil.rmtree(quarantine, ignore_errors=True)
+
+
 def _resolve_npm(
     spec: NpmExtensionSpec,
     *,
@@ -388,25 +431,14 @@ def _resolve_npm(
         # marker-less directory is visible at the final cache path.
         (staging / _NPM_CACHE_MARKER).write_text(json.dumps({"identity": identity, "short_identity": short_identity}))
 
-        # A directory already at `cache_dir` at this point is not a good
-        # cache entry — the check above (`_load_npm_cache_entry`) already
-        # ruled out a COMPLETE one, so what's left on disk here can only be a
-        # stale leftover from a resolve that was interrupted before writing
-        # its marker. Clear it so the rename below has a clean target.
-        if cache_dir.exists():
-            shutil.rmtree(cache_dir, ignore_errors=True)
-        try:
-            staging.rename(cache_dir)
-        except OSError:
-            # A genuine last-instant race: another process finished writing
-            # a COMPLETE, valid entry at `cache_dir` in between the check
-            # above and this rename. Its result is equally valid — use it
-            # instead of clobbering it or failing the trial.
-            cached = _load_npm_cache_entry(cache_dir)
-            if cached is None:
-                raise
-            return cached
-        return ResolvedExtension(host_dir=cache_dir / "package", identity=identity, short_identity=short_identity)
+        # Publish by rename only — see _publish_npm_cache_entry for why the
+        # occupied-target cases are handled by moving directories rather than
+        # by deleting one where another process may be reading it.
+        return _publish_npm_cache_entry(
+            staging,
+            cache_dir,
+            ResolvedExtension(host_dir=cache_dir / "package", identity=identity, short_identity=short_identity),
+        )
     finally:
         # No-op if `staging` was already renamed away above; cleans up a
         # leftover only when this resolve returned early (cache hit) or

@@ -55,11 +55,18 @@ every run's input validation in the first second.
 - Every workflow must be a `*.workflow.ts` file, **at the top level of this
   directory**. `discoverWorkflows` (`kimchi-workflows/src/host/workflow-catalog.ts`)
   does a non-recursive `readdir` for `*.workflow.ts`, so a workflow file
-  nested in a subdirectory is invisible to it — only its helper modules may
-  live under a subdirectory (like `ferment/` here), reached by relative
-  import from the top-level file. `WorkflowAgent.install()` fails loudly — at
-  install, not ten minutes into a trial — if the top level of this directory
-  contains none.
+  nested in a subdirectory is invisible to every name-based lookup — only its
+  helper modules may live under a subdirectory (like `ferment/` here), reached
+  by relative import from the top-level file. The upload is recursive so those
+  helpers reach the container; discovery is not. `WorkflowAgent.install()`
+  fails at install if nothing that reaches the container can serve the
+  requested `workflow=`.
+
+  A nested file can still be run by path —
+  `workflow=.kimchi/workflows/<subdir>/<file>.workflow.ts`, which
+  `resolveWorkflow` tries before any name lookup. That is an escape hatch, not
+  the convention: it puts a container path into `AgentInfo.version` where a
+  workflow name belongs.
 - Each file imports `@kimchi-dev/kimchi-workflows` (and `typebox` for its
   input/output schemas) with no `node_modules` alongside it. Both bare
   imports are supplied at load time by the extension's `jiti`-based loader
@@ -126,26 +133,19 @@ path — never a deep `src/` or `dist/` path — for the same reason "What goes
 here" gives workflow files themselves: those paths are not exported and are
 free to change shape without notice.
 
-**`node_modules` here must never reach a task container.** It is
-`.gitignore`'d (`benchmark/terminal-bench-2/.gitignore`), so `git` is not the
-risk — but `WorkflowAgent.install()` (`src/kimchi_agent/workflow_agent.py`)
-uploads this entire directory to `/installed-agent/workflows` **verbatim,
-straight off local disk**, with no filtering of any kind (`environment.
-upload_dir(source_dir=WORKFLOWS_HOST_DIR, ...)`, which on the Docker
-environment is a literal `docker cp <dir>/. container:<target>`). It does not
-consult `.gitignore`. So if you run `npm install` here (as above) and then,
-in that same checkout, launch a real benchmark trial with `WorkflowAgent`,
-whatever is physically sitting in `node_modules/` at that moment — currently
-tens of MB of `typescript`/`vitest`/`typebox`, plus a
-`node_modules/@kimchi-dev/kimchi-workflows` symlink that points *outside this
-with `package.json`, `package-lock.json`, `tsconfig.json`, `vitest.config.ts`
-and this whole `test/` directory. None of it is needed there (see the first
-paragraph above), so at best it's dead weight and at worst a broken symlink
-or a container-side confusion about what's a real workflow file (`*.workflow.ts`
-discovery is non-recursive and unaffected, but the upload itself is not). Run
-`npm run typecheck`/`npm test` from a scratch checkout or `rm -rf
-workflows/node_modules workflows/package-lock.json` before a real trial if
-this matters to you — and treat this as a bug in `WorkflowAgent.install()`
-worth fixing properly (e.g. uploading only `*.workflow.ts` plus subdirectory
-helpers, or shelling out to `git archive`/an explicit exclude list) rather
-than a permanent manual step.
+**None of this dev-only scaffolding reaches a task container**, so there is
+nothing to clean up before a trial. `WorkflowAgent.install()` stages a copy
+filtered through `WORKFLOWS_UPLOAD_IGNORE` and uploads that instead of this
+directory: `node_modules`, `test`, `package.json`, `package-lock.json`,
+`tsconfig.json`, `vitest.config.ts`, `.gitignore` and `README.md` are all
+excluded. It is a denylist because a workflow may legitimately need a data
+file beside it. Two tests in `workflow_agent_test.py` pin the filtering — add
+any new dev-only scaffolding to that tuple and to those tests.
+
+Worth knowing anyway, since it explains the exclusions: `npm install` here
+puts tens of MB of `typescript`/`vitest`/`typebox` in `node_modules/`, plus a
+`node_modules/@kimchi-dev/kimchi-workflows` entry that on some setups is a
+symlink pointing *outside this directory*. Uploaded, that would be dead
+weight at best and a dangling symlink at worst. `*.workflow.ts` discovery is
+non-recursive, so it was never at risk of mistaking any of it for a workflow
+— the cost was purely upload size and broken links.
